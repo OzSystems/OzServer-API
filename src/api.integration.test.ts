@@ -393,6 +393,52 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
       { action: "departure_outcome", result: "as_settled", tracked_by: extender.callsign }]);
   });
 
+  describe("a callsign used again while its last flight's record is still held", () => {
+    const old = {
+      callsign: "NAC362", current_sector: "GRP", dep_airport: "YBBN", des_airport: "YSSY", atd: "2026-12-26T08:30:00Z",
+      label_op_data: "Q12", assigned_ssr_code: 1234, controlling_cid: primary.cid, controlling_callsign: primary.callsign
+    };
+    const push = (flight: Record<string, unknown>) => post("/fdr/batch", primary, { flights: [{ callsign: "NAC362", ...flight }] });
+    const record = async () => (await db.query("SELECT data FROM flight_data_records WHERE callsign='NAC362'")).rows[0].data;
+    const listed = async (ades: string) =>
+      (await get(`/arrivals/${ades}`, primary)).json().flights.map((row: { callsign: string }) => row.callsign);
+
+    beforeEach(async () => {
+      await post("/sectors/GRP/claim", primary);
+      await push({ ...old, state: "STATE_CONTROLLED" });
+    });
+
+    it("keeps nothing of the last flight for one between other aerodromes", async () => {
+      await push({ state: "STATE_FINISHED" });
+      await push({ state: "STATE_COORDINATED", dep_airport: "YSSY", des_airport: "YBBN" });
+      expect(await record()).toEqual({ state: "STATE_COORDINATED", dep_airport: "YSSY", des_airport: "YBBN" });
+      expect(await listed("YBBN")).toEqual([]);
+
+      await push({ state: "STATE_CONTROLLED", atd: "2026-12-26T10:30:00Z" });
+      expect(await listed("YBBN")).toEqual(["NAC362"]);
+    });
+
+    it("does so when nobody reported the last flight finished", async () => {
+      await push({ state: "STATE_COORDINATED", dep_airport: "YSSY", des_airport: "YBBN" });
+      expect(await record()).not.toHaveProperty("atd");
+      expect(await record()).not.toHaveProperty("label_op_data");
+    });
+
+    it("clears only the departure time for the same flight plan activated again", async () => {
+      await push({ state: "STATE_FINISHED" });
+      await push({ state: "STATE_COORDINATED", dep_airport: "YBBN", des_airport: "YSSY" });
+      expect(await record()).toMatchObject({ atd: null, assigned_ssr_code: 1234, label_op_data: "Q12" });
+      expect(await listed("YSSY")).toEqual([]);
+    });
+
+    it("keeps a flight that diverts, or that a client which missed its take-off reports", async () => {
+      await push({ state: "STATE_CONTROLLED", des_airport: "YMML" });
+      expect(await record()).toMatchObject({ atd: old.atd, label_op_data: "Q12", des_airport: "YMML" });
+      await push({ state: "STATE_COORDINATED", des_airport: "YMML" });
+      expect(await record()).toMatchObject({ atd: old.atd, label_op_data: "Q12" });
+    });
+  });
+
   it("drops a request nobody is waiting on any more, at the sweep", async () => {
     await post("/sectors/INA/claim", extender);
     const gone: Identity = { cid: 1000015, callsign: "XX-LFT_CTR" };
