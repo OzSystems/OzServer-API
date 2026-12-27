@@ -393,6 +393,18 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
       { action: "departure_outcome", result: "as_settled", tracked_by: extender.callsign }]);
   });
 
+  it("does not settle a flight that has departed already, only the callsign's next one", async () => {
+    await post("/sectors/FAR/claim", extender);
+    await post("/fdr/batch", extender, { flights: [{ callsign: "QFA2", current_sector: "FAR", authority_sector: "FAR", dep_airport: "YBCG",
+      atd: "2026-12-26T00:00:00Z", state: "STATE_CONTROLLED", controlling_cid: extender.cid, controlling_callsign: extender.callsign }] });
+    const report = async (dep_airport?: string) => (await post("/fdr/departures", extender, {
+      flights: [{ callsign: "QFA2", sector: "FAR", source: "rules", strip: "none", ...(dep_airport ? { dep_airport } : {}) }] })).json().departures
+      .filter((departure: { callsign: string }) => departure.callsign === "QFA2");
+    expect(await report("YBCG")).toEqual([]);
+    expect((await db.query("SELECT 1 FROM client_logs WHERE category='Departure' AND context->>'fdr_callsign'='QFA2'")).rows).toEqual([]);
+    expect(await report("YSSY")).toHaveLength(1);
+  });
+
   describe("a callsign used again while its last flight's record is still held", () => {
     const old = {
       callsign: "NAC362", current_sector: "GRP", dep_airport: "YBBN", des_airport: "YSSY", atd: "2026-12-26T08:30:00Z",
@@ -1678,7 +1690,7 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
     ]);
   });
 
-  it("keeps each tracked flight's TAS check for the console, the ones out by over two minutes first", async () => {
+  it("keeps each tracked flight's TAS check for the console, the ones over two minutes out at two waypoints first", async () => {
     const at = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
     const flight = (callsign: string, extra: Record<string, unknown>) => ({
       callsign, waypoint: "TESAT", eto: at(10), status: "monitoring", rfl: 37000, altitude: 37000, tas: 450, ground_speed: 455, ...extra
@@ -1690,11 +1702,21 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
     expect((await post("/tas", primary, { flights: [{ callsign: "X" }] })).statusCode).toBe(422);
     expect((await post("/tas", primary, { flights: [
       flight("QFA1", { projected_delta_seconds: 30 }),
-      // Passed its last waypoint three minutes late.
+      // Passed its last two waypoints three and two and a half minutes late.
       // Its leg was planned at 20 minutes at 450 kt and took 23: 450 x 20/23 = 391, so 390 kt.
-      flight("ANZ2", { projected_delta_seconds: 10, last: { waypoint: "SOSIB", eto: at(-20), ato: at(-17), delta_seconds: 180, start: at(-40), tas: 450 } }),
-      // Heading for its next one 2.5 minutes early.
-      flight("VOZ3", { projected_delta_seconds: -150 }),
+      flight("ANZ2", { projected_delta_seconds: 10, last: { waypoint: "SOSIB", eto: at(-20), ato: at(-17), delta_seconds: 180, start: at(-40), tas: 450 },
+        previous: { waypoint: "MARUB", eto: at(-43), ato: at(-40), delta_seconds: 150, start: at(-60), tas: 450 } }),
+      // No waypoint passed yet: however far out it is heading, there is nothing to check.
+      flight("VHYDD", { projected_delta_seconds: 277 }),
+      // One waypoint only, one within limits, one late and one early, and two late at a TAS since changed.
+      flight("VOZ3", { last: { waypoint: "SOSIB", eto: at(-20), ato: at(-17), delta_seconds: 180, tas: 450 } }),
+      flight("RXA5", { last: { waypoint: "B", eto: at(-20), ato: at(-17), delta_seconds: 180, tas: 450 },
+        previous: { waypoint: "A", eto: at(-40), ato: at(-39), delta_seconds: 60, tas: 450 } }),
+      flight("RXA6", { last: { waypoint: "B", eto: at(-20), ato: at(-17), delta_seconds: 180, tas: 450 },
+        previous: { waypoint: "A", eto: at(-40), ato: at(-43), delta_seconds: -180, tas: 450 } }),
+      flight("RXA7", { tas: 420, last: { waypoint: "B", eto: at(-20), ato: at(-17), delta_seconds: 180, tas: 450 },
+        previous: { waypoint: "A", eto: at(-40), ato: at(-37), delta_seconds: 180, tas: 450 } }),
+      flight("RXA8", { status: "direct", leg_spoiled: "direct" }),
       // Vectored: its projection does not count.
       flight("JST4", { status: "vectored", leg_spoiled: "vectored", projected_delta_seconds: -400 })
     ] })).statusCode).toBe(200);
@@ -1703,10 +1725,10 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
     const read = (await admin("?server=live")).json();
     expect(read.flag_seconds).toBe(120);
     expect(read.flights.map((f: { callsign: string; flagged: boolean }) => `${f.callsign}:${f.flagged}`))
-      .toEqual(["ANZ2:true", "VOZ3:true", "JST4:false", "QFA1:false"]);
+      .toEqual(["ANZ2:true", "JST4:false", "QFA1:false", "RXA5:false", "RXA6:false", "RXA7:false", "RXA8:false", "VHYDD:false", "VOZ3:false"]);
     expect(read.flights[0]).toMatchObject({ delta_seconds: 180, recommended_tas: 390, tracked_by: primary.callsign, server: "live" });
-    // No leg start sent: no recommendation.
-    expect(read.flights[1]).toMatchObject({ callsign: "VOZ3", recommended_tas: null });
+    // Out at one waypoint only: how far is shown, with nothing recommended.
+    expect(read.flights.at(-1)).toMatchObject({ callsign: "VOZ3", delta_seconds: 180, recommended_tas: null });
     expect((await admin("?server=sb1")).json().flights).toEqual([]);
     expect((await admin("?server=moon")).statusCode).toBe(400);
 
@@ -1721,8 +1743,9 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
     const carried = (await post("/tas", extender, { flights: [waiting("ANZ2", "TESAT"), waiting("JST4", "TESAT"), waiting("VOZ3", "OTHER")] })).json();
     expect(carried.legs).toEqual([
       { callsign: "ANZ2", waypoint: "TESAT", eto: expect.any(String), leg_start: null, leg_tas: null, leg_spoiled: null,
-        last: { waypoint: "SOSIB", eto: expect.any(String), ato: expect.any(String), delta_seconds: 180, start: expect.any(String), tas: 450 } },
-      { callsign: "JST4", waypoint: "TESAT", eto: expect.any(String), leg_start: null, leg_tas: null, leg_spoiled: "vectored", last: null }
+        last: { waypoint: "SOSIB", eto: expect.any(String), ato: expect.any(String), delta_seconds: 180, start: expect.any(String), tas: 450 },
+        previous: { waypoint: "MARUB", eto: expect.any(String), ato: expect.any(String), delta_seconds: 150, start: expect.any(String), tas: 450 } },
+      { callsign: "JST4", waypoint: "TESAT", eto: expect.any(String), leg_start: null, leg_tas: null, leg_spoiled: "vectored", last: null, previous: null }
     ]);
     const after = (await admin()).json().flights as Array<{ callsign: string; status: string; eto: string | null; tracked_by: string }>;
     expect(after.map(f => `${f.callsign}:${f.status}:${f.eto ? "eto" : "-"}:${f.tracked_by}`)).toEqual([

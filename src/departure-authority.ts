@@ -14,7 +14,9 @@
 //
 // In memory only: every plugin reports again within seconds of a restart.
 
-export type DepartureReport = { callsign: string; sector: string; source: "strip" | "rules" };
+// strip: what OzStrips had for the flight on the reporting client, for the log.
+export type StripState = "none" | "no_frequency" | "frequency";
+export type DepartureReport = { callsign: string; sector: string; source: "strip" | "rules"; strip?: StripState };
 export type DepartureAuthority = { callsign: string; sector: string; controller_callsign: string };
 // held_seconds: how long they have held the sector, for the log.
 export type SectorOwner = { cid: number; callsign: string; held_seconds?: number };
@@ -35,17 +37,21 @@ export const WATCH_MS = 10 * 60_000;
 //   departure_settled   who a flight goes to, or has changed to. sector_held_seconds is how long the
 //                       new controller had held the sector by then: after a sector changes hands, how
 //                       long OzServer took to notice.
-//   departure_left      nobody could be named: sector_not_held, or not_taking_part (its owner's plugin
-//                       does not call). vatSys's own choice stands.
+//   departure_left      nobody could be named: sector_not_held, not_taking_part (its owner's plugin
+//                       does not call) or no_plugin (a controller without the plugin has it). vatSys's
+//                       own choice stands.
 //   departure_outcome   who had it once airborne, and how long after. result: as_settled, elsewhere,
 //                       left (never settled) or nobody.
+//
+// Each carries strips: how many plugins had no strip for the flight, one without a departure
+// frequency, or one with.
 export type DepartureEvent = { message: string; context: Record<string, unknown> & { action: string } };
 
 type Client = { at: number; reports: Map<string, DepartureReport> };
 type Settled = { sector: string; controller: string; votedAt: number };
 type Watched = {
   sector: string; controller: string | null; settled: boolean; since: number; seenAt: number;
-  source: "strip" | "rules"; changes: number; departedAt: number | null;
+  source: "strip" | "rules"; strips: Partial<Record<StripState, number>>; changes: number; departedAt: number | null;
 };
 type State = { clients: Map<number, Client>; settled: Map<string, Settled>; watched: Map<string, Watched>; events: DepartureEvent[] };
 
@@ -77,11 +83,17 @@ export class DepartureAuthorities {
   // One sector per flight. A frequency set on a strip was put there for this flight, so it counts
   // before the rules; then the sector most plugins name; then the one settled on last time, so two
   // equally backed ones do not alternate; then by name.
-  settle(server: string, owners: Map<string, SectorOwner>, now = Date.now()): DepartureAuthority[] {
+  //
+  // external: who has a sector nobody holds on OzServer, by name - a controller without the plugin.
+  settle(server: string, owners: Map<string, SectorOwner>, now = Date.now(), external: Map<string, string> = new Map()): DepartureAuthority[] {
     const state = this.of(server);
     const votes = new Map<string, Map<string, { strip: number; rules: number }>>();
+    const strips = new Map<string, Partial<Record<StripState, number>>>();
     for (const client of this.present(server, now)) {
-      for (const { callsign, sector, source } of client.reports.values()) {
+      for (const { callsign, sector, source, strip } of client.reports.values()) {
+        const seen = strips.get(callsign) ?? {};
+        if (strip) seen[strip] = (seen[strip] ?? 0) + 1;
+        strips.set(callsign, seen);
         let flight = votes.get(callsign);
         if (!flight) votes.set(callsign, flight = new Map());
         const count = flight.get(sector) ?? { strip: 0, rules: 0 };
@@ -104,7 +116,7 @@ export class DepartureAuthorities {
       const [sector, count] = best ?? ranked[0]!;
       const owner = owners.get(sector);
       if (best) settled.set(callsign, { sector, controller: owner!.callsign, votedAt: now });
-      this.watch(state, callsign, sector, owner, best !== undefined, count, now);
+      this.watch(state, callsign, sector, owner, external.get(sector), best !== undefined, count, strips.get(callsign) ?? {}, now);
     }
     for (const [callsign, last] of state.settled) {
       if (votes.has(callsign) || now - last.votedAt > LINGER_MS || !takesPart(last.sector)) continue;
@@ -133,24 +145,25 @@ export class DepartureAuthorities {
     return this.servers.get(server)?.events.splice(0) ?? [];
   }
 
-  private watch(state: State, callsign: string, sector: string, owner: SectorOwner | undefined, settled: boolean,
-    votes: { strip: number; rules: number }, now: number): void {
+  private watch(state: State, callsign: string, sector: string, owner: SectorOwner | undefined, external: string | undefined,
+    settled: boolean, votes: { strip: number; rules: number }, strips: Partial<Record<StripState, number>>, now: number): void {
     const before = state.watched.get(callsign);
-    const controller = owner?.callsign ?? null;
+    const controller = owner?.callsign ?? external ?? null;
     const source = votes.strip > 0 ? "strip" : "rules";
     if (before && before.sector === sector && before.controller === controller && before.settled === settled) {
       before.seenAt = now;
       before.source = source;
+      before.strips = strips;
       return;
     }
     // Already airborne: a late report changes nothing vatSys has not acted on.
     if (before?.departedAt) return;
 
     state.watched.set(callsign, {
-      sector, controller, settled, source, since: now, seenAt: now, changes: before ? before.changes + 1 : 0, departedAt: null
+      sector, controller, settled, source, strips, since: now, seenAt: now, changes: before ? before.changes + 1 : 0, departedAt: null
     });
     const context = {
-      fdr_callsign: callsign, sector, controller, source, votes,
+      fdr_callsign: callsign, sector, controller, source, votes, strips,
       previous: before ? { sector: before.sector, controller: before.controller, settled: before.settled, for_seconds: seconds(now - before.since) } : null
     };
     if (settled) {
@@ -163,9 +176,10 @@ export class DepartureAuthorities {
         }
       });
     } else {
-      const reason = owner ? "not_taking_part" : "sector_not_held";
+      const reason = owner ? "not_taking_part" : external ? "no_plugin" : "sector_not_held";
       state.events.push({
-        message: `${callsign} is left to vatSys: ${owner ? `${controller}, who has ${sector}, is not on a plugin that takes part` : `nobody holds ${sector} on OzServer`}`,
+        message: `${callsign} is left to vatSys: ${owner ? `${controller}, who has ${sector}, is not on a plugin that takes part`
+          : external ? `${external} has ${sector}, without the plugin` : `nobody holds ${sector} on OzServer`}`,
         context: { action: "departure_left", reason, ...context }
       });
     }
@@ -183,7 +197,7 @@ export class DepartureAuthorities {
       message,
       context: {
         action: "departure_outcome", result, fdr_callsign: callsign, sector: flight.sector, controller: flight.controller,
-        tracked_by: trackedBy, as_meant: trackedBy !== null && trackedBy === flight.controller, source: flight.source,
+        tracked_by: trackedBy, as_meant: trackedBy !== null && trackedBy === flight.controller, source: flight.source, strips: flight.strips,
         // To the nearest few seconds: the plugins send flights every 5.
         taken_after_seconds: trackedBy === null ? null : after,
         // A decision made just before take-off is one the 10-second interval could have missed.
