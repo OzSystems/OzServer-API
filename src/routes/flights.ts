@@ -55,6 +55,28 @@ function mergeRouteTimes(pushed: unknown[], previous: unknown, stated: boolean):
   });
 }
 
+// Whether a push is a callsign starting again on a record left by its last flight. A record outlives
+// its flight by FDR_RETAIN_MINUTES, and a push leaves out what it has no value for - a flight that
+// has not departed has no `atd` to send - so merged onto the old record, the new flight kept the old
+// one's departure time, code and label: departed on the ground, and on the Arrival List at the gate.
+//
+// - "new_flight": other aerodromes than the record's. Nothing of the old flight is kept.
+// - "not_departed": the same aerodromes (circuits, or a flight plan activated again), finished before
+//   and now waiting to depart. Only the departure time goes.
+//
+// Changed aerodromes alone are not enough: a flight diverting is still the same flight. It has to have
+// finished first or, if nobody reported that, to be back to waiting for departure. Nor is a push without
+// a departure time alone: a client that never saw the take-off sends the same for a flight in the air.
+const OVER = new Set<unknown>(["STATE_FINISHED", "STATE_INACTIVE"]);
+const BEFORE_DEPARTURE = new Set<unknown>(["STATE_PREACTIVE", "STATE_COORDINATED"]);
+export function startsAgain(data: Record<string, unknown>, previous: Record<string, unknown>): "new_flight" | "not_departed" | null {
+  const waiting = BEFORE_DEPARTURE.has(data.state) && data.atd == null;
+  const over = OVER.has(previous.state);
+  const differs = (key: string) => typeof data[key] === "string" && typeof previous[key] === "string" && data[key] !== previous[key];
+  if ((over || waiting) && (differs("dep_airport") || differs("des_airport"))) return "new_flight";
+  return over && waiting && previous.atd != null ? "not_departed" : null;
+}
+
 async function upsert(flights: Array<z.infer<typeof flightSchema>>, identity: ControllerIdentity) {
   const { results, noticeable } = await store(flights, identity);
   // Committed by now, so whoever this prompts to read again is answered with it.
@@ -195,21 +217,25 @@ async function store(flights: Array<z.infer<typeof flightSchema>>, identity: Con
       const storedCallsign = keepAwayAuthority ? existing!.controlling_callsign : controlling_callsign;
       if (keepAwayAuthority) delete data.state;
 
-      const previousData = existing?.data ?? {};
+      // Not from a stand-in, whose copy of the flight says nothing of its tracked state (above).
+      const again = existing && !keepAwayAuthority ? startsAgain(data, existing.data ?? {}) : null;
+      if (again === "not_departed") data.atd = null;
+      // What this push is added to: nothing, for a new flight.
+      const previousData = again === "new_flight" ? {} : existing?.data ?? {};
       if (Array.isArray(data.route_points))
         data.route_points = mergeRouteTimes(data.route_points, previousData.route_points, data.route_times_known === true);
       delete data.route_times_known;
-      const previousState = previousData.state ?? null;
+      const previousState = existing?.data?.state ?? null;
       const nextState = data.state ?? previousState;
       await client.query(
         `INSERT INTO flight_data_records (callsign,controlling_cid,controlling_callsign,current_sector,data,last_seen_at,server)
          VALUES ($1,$2,$3,$4,$5,now(),$6) ON CONFLICT (callsign, server) DO UPDATE SET
          controlling_cid=excluded.controlling_cid,controlling_callsign=excluded.controlling_callsign,
-         current_sector=excluded.current_sector,data=flight_data_records.data || excluded.data,last_seen_at=now()`,
-        [callsign, storedCid, storedCallsign, current_sector, JSON.stringify(data), identity.server]);
+         current_sector=excluded.current_sector,data=CASE WHEN $7 THEN excluded.data ELSE flight_data_records.data || excluded.data END,last_seen_at=now()`,
+        [callsign, storedCid, storedCallsign, current_sector, JSON.stringify(data), identity.server, again === "new_flight"]);
 
       // Who has it: the tag owner on record, or the controller without the plugin vatSys shows tracking it.
-      departureAuthorities.observe(identity.server, callsign, (data.atd ?? previousData.atd) != null, storedCallsign ?? (trackedBy || null));
+      departureAuthorities.observe(identity.server, callsign, (hasOwn(data, "atd") ? data.atd : previousData.atd) != null, storedCallsign ?? (trackedBy || null));
 
       if (existing?.controlling_cid && existing.controlling_cid !== storedCid)
         noteAuthorityLeft(identity.server, callsign, existing.controlling_cid);
@@ -220,7 +246,7 @@ async function store(flights: Array<z.infer<typeof flightSchema>>, identity: Con
         || existing.current_sector !== current_sector
         || previousState !== nextState;
 
-      if (changed || changesLabel(data, previousData)) noticeable = true;
+      if (changed || again || changesLabel(data, previousData)) noticeable = true;
 
       if (changed) {
         await writeDiagnosticLog(client, identity, "ServerFDR", `Updated ${callsign} FDR authority/state`, {
@@ -238,7 +264,8 @@ async function store(flights: Array<z.infer<typeof flightSchema>>, identity: Con
             current_sector,
             state: nextState
           },
-          standing_in_for_away_controller: keepAwayAuthority || undefined
+          standing_in_for_away_controller: keepAwayAuthority || undefined,
+          callsign_reused: again ?? undefined
         });
       }
       results.push({ callsign, updated: true });
