@@ -820,7 +820,9 @@ export async function sectorRoutes(app: FastifyInstance): Promise<void> {
       [request.controller.cid, request.controller.callsign, request.controller.server])).rows[0];
     const resumed: string[] = [];
     const restoredFlights: string[] = [];
-    if (snapshot && Date.now() - new Date(snapshot.created_at).getTime() <= config.RESUME_WINDOW_MINUTES * 60_000) {
+    const snapshotFresh = Boolean(snapshot)
+      && Date.now() - new Date(snapshot.created_at).getTime() <= config.RESUME_WINDOW_MINUTES * 60_000;
+    if (snapshotFresh) {
       // Not what a controller without the plugin has taken on meanwhile (external-control.ts).
       const { holdings } = await externalHoldings(client, request.controller.server);
       for (const name of snapshot.sectors as string[]) {
@@ -854,6 +856,19 @@ export async function sectorRoutes(app: FastifyInstance): Promise<void> {
     const handover = await handOverPosition(client, request.controller, positionSectors);
     resumed.push(...handover.sectors.filter(name => !resumed.includes(name)));
 
+    // What this controller held when they left and did not get back, because somebody connected
+    // holds it now - usually whoever covers the airspace, who was given it as they left
+    // (reassignFreedSectors). It stays with that controller, who may be working it; the plugin
+    // offers to request all of it back at once. BN_APP came back after 76 seconds (27 Dec 2026) and
+    // had to ask BN-INL_CTR for each of seven sectors.
+    const notResumed = !snapshotFresh ? [] : (await client.query<SectorRow>(
+      `SELECT s.*,o.controller_cid,o.controller_callsign,o.last_seen_online_at
+         FROM sectors s JOIN sector_ownerships o ON o.sector_id=s.id AND o.server=$2
+        WHERE s.name=ANY($1::text[]) AND o.controller_cid<>$3
+        ORDER BY s.name`,
+      [snapshot.sectors, request.controller.server, request.controller.cid])).rows
+      .filter(isPresent).map(row => row.name);
+
     // Outside the snapshot branch because it answers both kinds of reconnect. An ungraceful
     // disconnect wrote no snapshot and gave nothing up, so there is nothing to restore - but vatSys
     // comes back with no jurisdiction, and the client must be told which tags are already its own
@@ -873,11 +888,12 @@ export async function sectorRoutes(app: FastifyInstance): Promise<void> {
       action: "resume",
       had_snapshot: Boolean(snapshot),
       resumed,
+      not_resumed: notResumed,
       position_handover: handover.from ? { from: handover.from, sectors: handover.sectors, flights: handover.flights } : null,
       restored_flights: restoredFlights
     });
 
-    return { resumed, flights: restoredFlights, sync: await syncPayload(client, request.controller) };
+    return { resumed, not_resumed: notResumed, flights: restoredFlights, sync: await syncPayload(client, request.controller) };
   }));
 
   app.post<{ Params: { id: string } }>("/sector-requests/:id/accept", async (request, reply) => {
