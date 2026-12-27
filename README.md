@@ -172,7 +172,7 @@ answers `401`.
 | `POST /sectors/:name/request` | Ask the current owner for a sector |
 | `POST /sectors/commit` | Apply a set of claims, releases and requests in one transaction; `take_dropped` and `take_external` as for a claim |
 | `POST /sectors/release-all` | Release everything, on a deliberate disconnect |
-| `POST /sectors/resume` | Recover sectors, and the tags to restore, after a dropped connection |
+| `POST /sectors/resume` | Recover sectors, and the tags to restore, after a dropped connection. `not_resumed` lists the ones another controller holds now, which can be requested back together |
 | `POST /sector-requests/:id/accept` · `/reject` · `/cancel` | Answer or withdraw one request |
 | `POST /sector-requests/accept-batch` · `/reject-batch` | Answer several requests at once |
 | `POST /sector-requests/:id/acknowledge-rejection` | Confirm a rejection was shown to the requester |

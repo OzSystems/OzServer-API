@@ -528,6 +528,59 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
     expect(await mine(primary)).toEqual(["GRP", "INA", "OUT"]);
   });
 
+  it("lists what somebody else was given meanwhile, and gives it back in one request", async () => {
+    // INA and FAR held by the leaver; GRP's holder covers INA, so INA passes to them. FAR is free.
+    const leaver = { cid: 1000009, callsign: "XX-INA_CTR" };
+    await post("/sectors/INA/claim", leaver);
+    await post("/sectors/FAR/claim", leaver);
+    await post("/sectors/GRP/claim", primary, { exclude: ["INA"] });
+    await post("/sectors/release-all", leaver);
+    expect(await mine(primary)).toEqual(["GRP", "INA", "OUT"]);
+
+    const resumed = (await post("/sectors/resume", leaver)).json();
+    expect(resumed.resumed).toEqual(["FAR"]);
+    expect(resumed.not_resumed).toEqual(["INA"]);
+    // Still the other controller's until they accept.
+    expect(await mine(primary)).toEqual(["GRP", "INA", "OUT"]);
+
+    await get("/sectors/sync", leaver);
+    await post("/sectors/commit", leaver, { request: resumed.not_resumed });
+    const requests = (await get("/sectors/sync", primary)).json().requests.from_me as Array<{ id: number }>;
+    expect(requests).toHaveLength(1);
+    await post("/sector-requests/accept-batch", primary, { request_ids: requests.map(request => request.id) });
+    expect(await mine(leaver)).toEqual(["FAR", "INA"]);
+  });
+
+  it("asks two holders in one commit, each for their own part", async () => {
+    await post("/sectors/GRP/claim", primary);
+    await post("/sectors/FAR/claim", primary);
+    await post("/sectors/release-all", primary);
+    await post("/sectors/GRP/claim", third);
+    await post("/sectors/FAR/claim", extender);
+
+    const resumed = (await post("/sectors/resume", primary)).json();
+    expect(resumed.not_resumed).toEqual(["FAR", "GRP", "INA", "OUT"]);
+    await post("/sectors/commit", primary, { request: ["GRP", "FAR"] });
+    const names = async (who: Identity) => ((await get("/sectors/sync", who)).json().requests.from_me as Array<{ sector: { name: string } }>)
+      .map(request => request.sector.name);
+    expect(await names(third)).toEqual(["GRP"]);
+    expect(await names(extender)).toEqual(["FAR"]);
+  });
+
+  it("lists nothing to ask for on a first logon, once the resume window has passed, or from a holder who dropped", async () => {
+    await post("/sectors/FAR/claim", extender);
+    expect((await post("/sectors/resume", primary)).json().not_resumed).toEqual([]);
+    await post("/sectors/release-all", extender);
+    await post("/sectors/FAR/claim", third);
+    await db.query("UPDATE resume_snapshots SET created_at=now()-interval '6 minutes'");
+    expect((await post("/sectors/resume", extender)).json().not_resumed).toEqual([]);
+
+    await post("/sectors/release-all", third);
+    await post("/sectors/FAR/claim", extender);
+    await goQuiet(extender);
+    expect((await post("/sectors/resume", third)).json().not_resumed).toEqual([]);
+  });
+
   it("closes a stale session under another callsign when the controller comes back as a new one", async () => {
     await post("/sectors/INA/claim", extender);
     await goQuiet(extender);
