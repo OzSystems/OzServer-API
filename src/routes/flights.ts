@@ -3,6 +3,7 @@ import { z } from "zod";
 import { hadAuthorityRecently, noteAuthorityLeft } from "../authority.js";
 import { config } from "../config.js";
 import { departureAuthorities, type SectorOwner } from "../departure-authority.js";
+import { externalHoldings } from "../external-control.js";
 import { readFlightList, sharedFlightLists } from "../flight-list.js";
 import { changesLabel, flightsChanged, flightsMoved } from "../flight-signals.js";
 import { writeDiagnosticLog } from "../diagnostics.js";
@@ -278,9 +279,26 @@ const departuresSchema = z.object({
   flights: z.array(z.object({
     callsign: z.string().trim().min(1).max(20),
     sector: z.string().trim().min(1).max(32),
-    source: z.enum(["strip", "rules"])
+    source: z.enum(["strip", "rules"]),
+    strip: z.enum(["none", "no_frequency", "frequency"]).optional().catch(undefined),
+    // Not sent by 0.5.1 and earlier.
+    dep_airport: z.string().trim().max(8).nullable().optional()
   })).max(500)
 });
+
+// The reported flights that have departed already, going by their records. A plugin that has just
+// connected has their flight plans as vatSys loads them, waiting to depart, until it hears otherwise
+// (KNG123, 27 Dec 2026, an hour after take-off). From another aerodrome it is the callsign's next
+// flight.
+async function alreadyDeparted(server: string, flights: { callsign: string; dep_airport?: string | null | undefined }[]): Promise<Set<string>> {
+  const from = new Map(flights.filter(flight => flight.dep_airport).map(flight => [flight.callsign, flight.dep_airport!.toUpperCase()]));
+  if (from.size === 0) return new Set();
+  const rows = (await pool.query<{ callsign: string; dep_airport: string | null }>(
+    `SELECT callsign, upper(data->>'dep_airport') AS dep_airport FROM flight_data_records
+      WHERE server=$1 AND callsign=ANY($2) AND (data->>'atd' IS NOT NULL OR data->>'state'='STATE_FINISHED')`,
+    [server, [...from.keys()]])).rows;
+  return new Set(rows.filter(row => row.dep_airport === from.get(row.callsign)).map(row => row.callsign));
+}
 
 export async function flightRoutes(app: FastifyInstance): Promise<void> {
   // Who each departure goes to as it takes off - see departure-authority.ts. Called every 10 seconds
@@ -290,7 +308,9 @@ export async function flightRoutes(app: FastifyInstance): Promise<void> {
     const parsed = departuresSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(422).send({ message: "Invalid departures.", errors: parsed.error.flatten() });
     const { server, cid } = request.controller;
-    departureAuthorities.report(server, cid, parsed.data.flights);
+    const departed = await alreadyDeparted(server, parsed.data.flights);
+    departureAuthorities.report(server, cid, parsed.data.flights.filter(flight => !departed.has(flight.callsign))
+      .map(({ callsign, sector, source, strip }) => ({ callsign, sector, source, ...(strip ? { strip } : {}) })));
 
     const sectors = departureAuthorities.sectors(server);
     const owners = new Map<string, SectorOwner>();
@@ -300,7 +320,16 @@ export async function flightRoutes(app: FastifyInstance): Promise<void> {
           WHERE o.server=$1 AND s.name=ANY($2)`, [server, sectors])).rows;
       for (const row of rows) owners.set(row.name, { cid: row.controller_cid, callsign: row.controller_callsign, held_seconds: row.held });
     }
-    const departures = departureAuthorities.settle(server, owners);
+    // Who has the rest, for the log: a controller without the plugin, perhaps.
+    const external = new Map<string, string>();
+    if (sectors.some(sector => !owners.has(sector))) {
+      const { holdings } = await externalHoldings(pool, server);
+      for (const sector of sectors) {
+        const holding = owners.has(sector) ? undefined : holdings.get(sector);
+        if (holding) external.set(sector, holding.callsign);
+      }
+    }
+    const departures = departureAuthorities.settle(server, owners, Date.now(), external);
     for (const event of departureAuthorities.takeEvents(server))
       await writeDiagnosticLog(pool, request.controller, "Departure", event.message, event.context);
     return { departures };

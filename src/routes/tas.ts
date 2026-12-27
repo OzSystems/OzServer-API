@@ -5,14 +5,25 @@ import { consoleAuth } from "./divisions.js";
 
 // TAS checks: whether each tracked flight is flying the TAS it filed (the plugin's TasMonitor, as
 // the OzTAS plugin did). The tracking controller's plugin reports its flights every 15 seconds;
-// the website's /console (TAS) reads them, the ones out by more than FLAG_SECONDS first.
+// the website's /console (TAS) reads them, the ones whose TAS looks wrong first.
 
-// Out by more than this, early or late, a flight is flagged to be looked into.
+// Out by more than this, early or late, at two waypoints, a flight is flagged to be looked into.
 export const FLAG_SECONDS = 120;
 // A report this old is from a plugin that has stopped: its flights are not shown.
 const FRESH_SECONDS = 90;
 
+// The statuses of a leg that does not count.
+const BROKEN = ["level", "vectored", "off_route", "direct", "holding"] as const;
+
 const time = z.string().datetime({ offset: true });
+const result = z.object({
+  waypoint: z.string().max(32),
+  eto: time,
+  ato: time,
+  delta_seconds: z.number().int(),
+  start: time.nullish(),
+  tas: z.number().int().positive().nullish()
+});
 const reportSchema = z.object({
   flights: z.array(z.object({
     callsign: z.string().trim().min(2).max(20).transform(value => value.toUpperCase()),
@@ -23,15 +34,11 @@ const reportSchema = z.object({
     leg_tas: z.number().int().positive().nullish(),
     projected: time.nullish(),
     projected_delta_seconds: z.number().int().nullish(),
-    last: z.object({
-      waypoint: z.string().max(32),
-      eto: time,
-      ato: time,
-      delta_seconds: z.number().int(),
-      start: time.nullish(),
-      tas: z.number().int().positive().nullish()
-    }).nullish(),
-    status: z.enum(["monitoring", "waiting", "level", "vectored", "off_route"]),
+    // The last waypoint passed on a leg that counted, and the one before it. Plugins before 0.5.2
+    // send no previous.
+    last: result.nullish(),
+    previous: result.nullish(),
+    status: z.enum(["monitoring", "waiting", ...BROKEN]),
     leg_spoiled: z.string().max(32).nullish(),
     altitude: z.number().int().nullish(),
     rfl: z.number().int().nullish(),
@@ -42,40 +49,30 @@ const reportSchema = z.object({
 
 type Check = z.infer<typeof reportSchema>["flights"][number];
 
-// One timing of a leg: vatSys's estimate against when the aircraft got there (or will, at its
-// groundspeed), with when the leg began and the TAS it was flown at, where the plugin sent them.
-type Timing = { delta: number; start?: string | null; eto?: string | null; actual?: string | null; tas?: number | null };
-
-function timings(check: Check): Timing[] {
-  const found: Timing[] = [];
-  if (check.last) found.push({ delta: check.last.delta_seconds, start: check.last.start, eto: check.last.eto, actual: check.last.ato, tas: check.last.tas });
-  if (check.status === "monitoring" && typeof check.projected_delta_seconds === "number")
-    found.push({ delta: check.projected_delta_seconds, start: check.leg_start, eto: check.eto, actual: check.projected, tas: check.leg_tas });
-  return found;
-}
-
-// How far out the flight is: the last waypoint it passed on a leg that counted, or where it is
-// heading now while its leg still counts - whichever is further.
-function worstTiming(check: Check): Timing | null {
-  return timings(check).reduce<Timing | null>((a, b) => !a || Math.abs(b.delta) > Math.abs(a.delta) ? b : a, null);
-}
-
-export function worstDelta(check: Check): number | null {
-  return worstTiming(check)?.delta ?? null;
+// Whether the filed TAS looks wrong: the flight was out by more than FLAG_SECONDS at each of the last
+// two waypoints it passed on legs that counted, both late or both early, at the TAS it still has
+// filed. Never from where it is heading: a slow climb or a reconnect puts that minutes out. The
+// plugin has the same rule for the TAS it shows in the label (TasLeg.OutBy).
+export function checkTas(check: Check): boolean {
+  const { last, previous } = check;
+  if (!last || !previous) return false;
+  return Math.abs(last.delta_seconds) > FLAG_SECONDS && Math.abs(previous.delta_seconds) > FLAG_SECONDS
+    && last.delta_seconds > 0 === previous.delta_seconds > 0
+    && (last.tas ?? null) === (check.tas ?? null) && (previous.tas ?? null) === (check.tas ?? null);
 }
 
 // Legs shorter than this, planned or flown, say too little about the TAS to recommend one.
 const MIN_LEG_SECONDS = 120;
 
-// The TAS that would have had vatSys's estimate right for the leg the flight is furthest out on:
-// the filed TAS scaled by how long the leg was planned to take against how long it took (or is
-// taking), to the nearest 10 kt. Null when the leg's start or TAS was not sent, or the leg is short.
+// The TAS that would have had vatSys's estimate right for the last leg timed: the filed TAS scaled by
+// how long the leg was planned to take against how long it took, to the nearest 10 kt. Null unless the
+// TAS looks wrong, or when the leg's start or TAS was not sent, or the leg is short.
 export function recommendedTas(check: Check): number | null {
-  const timing = worstTiming(check);
-  if (!timing?.start || !timing.tas || !timing.eto || !timing.actual) return null;
+  const timing = check.last;
+  if (!checkTas(check) || !timing?.start || !timing.tas) return null;
   const start = Date.parse(timing.start);
   const planned = (Date.parse(timing.eto) - start) / 1000;
-  const flown = (Date.parse(timing.actual) - start) / 1000;
+  const flown = (Date.parse(timing.ato) - start) / 1000;
   if (!(planned >= MIN_LEG_SECONDS && flown >= MIN_LEG_SECONDS)) return null;
   return Math.round(timing.tas * planned / flown / 10) * 10;
 }
@@ -86,13 +83,16 @@ export function recommendedTas(check: Check): number | null {
 // DOSEL and ARRAN (14 Dec 2026), and VOZ867's ARRAN went untimed.
 type CarriedLeg = {
   callsign: string; waypoint: string; eto: string; leg_start: string | null; leg_tas: number | null;
-  leg_spoiled: string | null; last: Check["last"] | null;
+  leg_spoiled: string | null; last: Check["last"] | null; previous: Check["previous"] | null;
 };
 
 function carryOver(flight: Check, before: Check | undefined): CarriedLeg | null {
   if (!before) return null;
-  // The last result stands until a newer one replaces it.
-  if (!flight.last && before.last) flight.last = before.last;
+  // The last results stand until newer ones replace them.
+  if (!flight.last && before.last) {
+    flight.last = before.last;
+    flight.previous = before.previous;
+  }
   if (flight.eto || !flight.waypoint || !before.eto || before.waypoint !== flight.waypoint) return null;
 
   flight.eto = before.eto;
@@ -102,7 +102,7 @@ function carryOver(flight: Check, before: Check | undefined): CarriedLeg | null 
   if (flight.status === "waiting") flight.status = (flight.leg_spoiled as Check["status"] | null) ?? "monitoring";
   return {
     callsign: flight.callsign, waypoint: flight.waypoint, eto: before.eto, leg_start: flight.leg_start ?? null,
-    leg_tas: flight.leg_tas ?? null, leg_spoiled: before.leg_spoiled ?? null, last: flight.last ?? null
+    leg_tas: flight.leg_tas ?? null, leg_spoiled: before.leg_spoiled ?? null, last: flight.last ?? null, previous: flight.previous ?? null
   };
 }
 
@@ -149,7 +149,7 @@ export async function adminTasRoutes(app: FastifyInstance): Promise<void> {
   await app.register(async admin => {
     admin.addHook("preHandler", consoleAuth);
 
-    // Every flight being checked, the ones out by more than FLAG_SECONDS first and furthest out
+    // Every flight being checked, the ones whose TAS looks wrong (checkTas) first and furthest out
     // first among them; then the rest by callsign.
     admin.get<{ Querystring: { server?: string } }>("/admin/tas", async (request, reply) => {
       const server = serverSchema.safeParse(request.query.server);
@@ -160,10 +160,10 @@ export async function adminTasRoutes(app: FastifyInstance): Promise<void> {
         [FRESH_SECONDS, server.data])).rows;
 
       const flights = rows.map(row => {
-        const delta = worstDelta(row.data);
+        const delta = row.data.last?.delta_seconds ?? null;
         return {
           ...row.data, server: row.server, callsign: row.callsign, tracked_by: row.reported_by_callsign, updated_at: row.updated_at,
-          delta_seconds: delta, flagged: delta !== null && Math.abs(delta) > FLAG_SECONDS,
+          delta_seconds: delta, flagged: checkTas(row.data),
           recommended_tas: recommendedTas(row.data)
         };
       }).sort((a, b) => Number(b.flagged) - Number(a.flagged)

@@ -37,6 +37,19 @@ describe("departure authority", () => {
     expect(all.settle("live", owners)[0]?.sector).toBe("SDS");
   });
 
+  it("logs a controller without the plugin by name, and what the strips had", () => {
+    const all = new DepartureAuthorities();
+    all.report("live", APP.cid, [{ ...flight("AAE"), strip: "no_frequency" }], 0);
+    all.report("live", TWR, [{ ...flight("AAE"), strip: "none" }], 0);
+    expect(all.settle("live", owners, 0, new Map([["AAE", "AD_APP"]]))).toEqual([]);
+    expect(all.takeEvents("live")).toMatchObject([{
+      message: "QFA1 is left to vatSys: AD_APP has AAE, without the plugin",
+      context: { reason: "no_plugin", controller: "AD_APP", strips: { no_frequency: 1, none: 1 } }
+    }]);
+    all.observe("live", "QFA1", true, "AD_APP", 1_000);
+    expect(all.takeEvents("live")).toMatchObject([{ context: { result: "left", as_meant: true, strips: { no_frequency: 1, none: 1 } } }]);
+  });
+
   it("does not alternate between two equally backed sectors", () => {
     const all = new DepartureAuthorities();
     all.report("live", APP.cid, []);
