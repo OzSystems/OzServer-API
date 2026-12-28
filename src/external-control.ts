@@ -60,7 +60,9 @@ export type ExternalController = {
 
 export type ExternalHolding = { sector: string; callsign: string; cid: number | null };
 
-export type ExternalHoldings = { controllers: ExternalController[]; holdings: Map<string, ExternalHolding> };
+// `counted` is every controller taken as working without the plugin, including one who holds nothing
+// because an OzServer controller has their sectors.
+export type ExternalHoldings = { controllers: ExternalController[]; holdings: Map<string, ExternalHolding>; counted: string[] };
 
 // A report counts for this long. Plugins report every 15 s and on every change they see, so a
 // controller logging off drops out within a few reports' worth of silence.
@@ -283,9 +285,30 @@ export function invalidateExternalHoldings(server: string): void {
 // Lost on a restart, which only means nobody counts as gone until the plugins' next reports.
 const lastNetworkReport = new Map<string, number>();
 
-export function noteNetworkReport(server: string, cid: number): void {
-  if (lastNetworkReport.size > 5000) lastNetworkReport.clear();
-  lastNetworkReport.set(`${server}|${cid}`, Date.now());
+// Since when each plugin has been reporting without a break.
+const reportingSince = new Map<string, number>();
+// When each callsign was last in any plugin's report.
+const lastInReport = new Map<string, number>();
+// When a callsign came back onto the plugins' lists after dropping off all of them: a new logon, seen
+// within seconds, where VATSIM's logon time takes up to a minute to say so and SweatBox has none (see
+// leftPlugin). Lost on a restart like the above, which leaves the logon time to decide.
+const cameBack = new Map<string, number>();
+
+export function noteNetworkReport(server: string, cid: number, callsigns: string[] = [], now = Date.now()): void {
+  for (const map of [lastNetworkReport, reportingSince, lastInReport, cameBack]) if (map.size > 5000) map.clear();
+  const reporter = `${server}|${cid}`;
+  const before = lastNetworkReport.get(reporter);
+  if (before === undefined || now - before > NETWORK_REPORT_WINDOW_SECONDS * 1000) reportingSince.set(reporter, now);
+  // Only a plugin that was reporting throughout the absence can tell it from one that nobody was
+  // there to see, or from its own list still filling after it connected.
+  const watching = now - reportingSince.get(reporter)! >= GONE_AFTER_SECONDS * 1000;
+  for (const callsign of callsigns) {
+    const key = `${server}|${callsign.toUpperCase()}`;
+    const seen = lastInReport.get(key);
+    if (watching && seen !== undefined && now - seen > GONE_AFTER_SECONDS * 1000) cameBack.set(key, now);
+    lastInReport.set(key, now);
+  }
+  lastNetworkReport.set(reporter, now);
 }
 
 export function externalHoldings(db: pg.Pool | pg.PoolClient, server: string): Promise<ExternalHoldings> {
@@ -369,7 +392,8 @@ async function computeExternalHoldings(db: pg.Pool | pg.PoolClient, server: stri
   const feed = new Map((data?.controllers ?? []).map(atc => [atc.callsign.toUpperCase(), atc]));
   // A plugin user who has left (or crashed), still listed by the feed or by another plugin's
   // vatSys. Told apart from the same callsign back without the plugin by VATSIM's logon time: a
-  // session that began after the plugin's last call is a new one. Otherwise they stay out for
+  // session that began after the plugin's last call is a new one, as is a callsign that went from
+  // every plugin's list and came back (cameBack). Otherwise they stay out for
   // LEFT_PLUGIN_WITHOUT_LOGON_MINUTES - so where there is no logon time (SweatBox, where only
   // vatSys's list is reported), a controller who reconnects without the plugin sooner goes
   // unnoticed for that long.
@@ -383,6 +407,7 @@ async function computeExternalHoldings(db: pg.Pool | pg.PoolClient, server: stri
     if (last === undefined) return false;
     const logon = Date.parse(feed.get(callsign)?.logon_time ?? "");
     if (!Number.isNaN(logon) && logon > last) return false;
+    if ((cameBack.get(`${server}|${callsign}`) ?? 0) > last) return false;
     return Date.now() - last < LEFT_PLUGIN_WITHOUT_LOGON_MINUTES * 60_000;
   };
   const gone = (callsign: string): boolean => {
@@ -478,7 +503,7 @@ async function computeExternalHoldings(db: pg.Pool | pg.PoolClient, server: stri
     controller.sectors = [...holdings.values()].filter(h => h.callsign === controller.callsign).map(h => h.sector).sort();
   }
 
-  return { controllers: ordered.filter(controller => controller.sectors.length > 0), holdings };
+  return { controllers: ordered.filter(controller => controller.sectors.length > 0), holdings, counted: ordered.map(controller => controller.callsign) };
 }
 
 // Bounded like routes/sectors.ts's covered(), against a cyclical grouping in the dataset.

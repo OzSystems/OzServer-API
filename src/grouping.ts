@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { externalHoldings, invalidateExternalHoldings, type ExternalHolding } from "./external-control.js";
 import type { ControllerIdentity } from "./types.js";
 
 // A sub-sector whose controller drops off goes back to whoever is working the group it sits
@@ -14,7 +15,10 @@ type Owner = { controller_cid: number; controller_callsign: string; last_seen_on
 // As in sectors.ts `covered`, only the ownership side of the join is scoped to `server`, and in the
 // join condition: a WHERE filter would drop a parent that is unowned on this server, which is the
 // "keep climbing" case this function relies on.
-async function findNearestGroupOwner(client: pg.PoolClient, name: string, server: string): Promise<Owner | null> {
+//
+// The climb stops at a group worked by a controller without the plugin (external-control.ts): what is
+// under it is theirs, not whoever is further up's.
+async function findNearestGroupOwner(client: pg.PoolClient, name: string, server: string, external: Map<string, ExternalHolding>): Promise<Owner | null> {
   let frontier = [name];
   const seen = new Set(frontier);
 
@@ -33,6 +37,7 @@ async function findNearestGroupOwner(client: pg.PoolClient, name: string, server
     if (owned) {
       return { controller_cid: owned.controller_cid!, controller_callsign: owned.controller_callsign!, last_seen_online_at: owned.last_seen_online_at };
     }
+    if (parents.some(parent => external.has(parent.name))) return null;
 
     frontier = parents.map(parent => parent.name).filter(parentName => !seen.has(parentName));
     for (const parentName of frontier) seen.add(parentName);
@@ -54,15 +59,23 @@ export async function reassignFreedSectors(
   const freed = (await client.query<{ id: string; name: string }>(
     "SELECT id,name FROM sectors WHERE id = ANY($1)", [freedSectorIds])).rows;
 
+  // Worked out afresh, with these rows gone: a sector somebody held counted as nobody else's until
+  // now. One that a controller without the plugin is logged on to is left to them. ML_DEP logged off
+  // holding all of Melbourne approach with ML_APP on without the plugin, and it went to ML-BLA_CTR,
+  // who had to give it up by hand (28 Dec 2026).
+  invalidateExternalHoldings(server);
+  const { holdings } = await externalHoldings(client, server);
+
   const reassigned: string[] = [];
 
   for (const sector of freed) {
+    if (holdings.has(sector.name)) continue;
     // Somebody claimed it in the meantime - leave it with them.
     if ((await client.query("SELECT 1 FROM sector_ownerships WHERE sector_id=$1 AND server=$2", [sector.id, server])).rowCount) {
       continue;
     }
 
-    const owner = await findNearestGroupOwner(client, sector.name, server);
+    const owner = await findNearestGroupOwner(client, sector.name, server, holdings);
     if (!owner) continue;
 
     // As last heard from as the row it follows, not as of now. The group's owner may have dropped

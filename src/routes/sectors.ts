@@ -7,7 +7,7 @@ import { config } from "../config.js";
 import { writeDiagnosticLog } from "../diagnostics.js";
 import { pool, transaction } from "../db.js";
 import { isWithinStartupGrace } from "../presence.js";
-import { externalHoldings, type ExternalHolding } from "../external-control.js";
+import { externalHoldings, invalidateExternalHoldings, type ExternalHolding } from "../external-control.js";
 import { clearFlightsOf, reassignFreedSectors, TMA_SECTOR_TYPES_SQL } from "../grouping.js";
 import type { ControllerIdentity } from "../types.js";
 
@@ -80,6 +80,8 @@ const sectorNames = z.array(z.string().max(32)).max(400);
 const mutationSchema = z.object({
   claim: sectorNames.default([]),
   release: sectorNames.default([]),
+  // Released by themselves, without what they cover - see releaseGroup's `only`.
+  release_only: sectorNames.default([]),
   request: sectorNames.default([]),
   // Applied to every sector in `claim` - see claimGroup's `exclusions`.
   exclude: sectorNames.default([]),
@@ -437,17 +439,24 @@ async function syncPayload(client: pg.Pool | pg.PoolClient, identity: Controller
 
 const PLUGIN_CLIENT_WINDOW_SECONDS = 15;
 
-async function releaseGroup(client: pg.PoolClient, identity: ControllerIdentity, name: string): Promise<boolean> {
-  const rows = await covered(client, name, identity.server);
+// `only` releases the named sector and leaves whatever it covers with the controller. Giving a
+// position back to its own controller, they choose which of its sectors go: ML_DEP gives up MDS and
+// keeps MAW, which MDS covers.
+async function releaseGroup(client: pg.PoolClient, identity: ControllerIdentity, name: string, only = false): Promise<boolean> {
+  const group = await covered(client, name, identity.server);
+  const rows = only ? group.filter(row => row.name === name) : group;
   const primary = rows.find(row => row.name === name);
   if (!primary || primary.controller_cid !== identity.cid) return false;
   const released = rows.filter(row => row.controller_cid === identity.cid);
   const releasedIds = released.map(row => row.id);
   await client.query("DELETE FROM sector_ownerships WHERE sector_id=ANY($1) AND controller_cid=$2 AND server=$3", [releasedIds, identity.cid, identity.server]);
   await client.query("DELETE FROM sector_requests WHERE sector_id=ANY($1) AND rejected_at IS NULL AND server=$2", [releasedIds, identity.server]);
+  // A controller without the plugin who is logged on to it has it from now on.
+  invalidateExternalHoldings(identity.server);
   await writeDiagnosticLog(client, identity, "ServerSector", `Released ${name}`, {
     action: "release",
     sector: name,
+    only,
     released: released.map(row => row.name)
   });
   return true;
@@ -715,6 +724,7 @@ export async function sectorRoutes(app: FastifyInstance): Promise<void> {
         // taken by committing again with take_dropped.
         conflicts: [] as Array<{ sector: string; owner: ConflictOwner }> };
       for (const name of parsed.data.release) (await releaseGroup(client, request.controller, name) ? result.released : result.failed).push(name);
+      for (const name of parsed.data.release_only) (await releaseGroup(client, request.controller, name, true) ? result.released : result.failed).push(name);
       for (const name of parsed.data.claim) {
         const claimed = await claimGroup(client, request.controller, name, parsed.data.exclude, false, parsed.data.primary_group, parsed.data.take_dropped, parsed.data.take_external);
         if (claimed.missing || claimed.refused.includes(name)) result.failed.push(name); else { result.claimed.push(...claimed.claimed); result.skipped.push(...claimed.skipped); result.withheld.push(...claimed.withheld); result.conflicts.push(...claimed.conflicts); }
@@ -737,6 +747,7 @@ export async function sectorRoutes(app: FastifyInstance): Promise<void> {
         requested_input: parsed.data.request,
         claim_input: parsed.data.claim,
         release_input: parsed.data.release,
+        release_only_input: parsed.data.release_only,
         exclusions: parsed.data.exclude,
         ...result
       });
@@ -761,6 +772,13 @@ export async function sectorRoutes(app: FastifyInstance): Promise<void> {
     const freed = (await client.query(
       "DELETE FROM sector_ownerships WHERE controller_cid=$1 AND controller_callsign=$2 AND server=$3 RETURNING sector_id",
       [request.controller.cid, request.controller.callsign, request.controller.server])).rows.map(row => row.sector_id);
+    // No longer running the plugin as far as anyone is concerned: for as long as they counted as it,
+    // the position they were logged on as was kept for them (external-control.ts, reserved) rather
+    // than being a controller without the plugin's who covers it.
+    await client.query(
+      `UPDATE plugin_clients SET last_seen_at=LEAST(last_seen_at, now()-($4*interval '1 second'))
+        WHERE controller_cid=$1 AND controller_callsign=$2 AND server=$3`,
+      [request.controller.cid, request.controller.callsign, request.controller.server, PLUGIN_CLIENT_WINDOW_SECONDS + 1]);
     // Here and in the disconnect sweep (the controller leaving), but deliberately not in
     // releaseGroup: reassigning on a release while still connected would bounce a sub-sector
     // straight back to anyone who also holds its parent, making it impossible to free one by hand.
@@ -873,16 +891,25 @@ export async function sectorRoutes(app: FastifyInstance): Promise<void> {
     // disconnect wrote no snapshot and gave nothing up, so there is nothing to restore - but vatSys
     // comes back with no jurisdiction, and the client must be told which tags are already its own
     // or it will offer them to the controller as incoming handovers.
-    restoredFlights.push(...(await client.query(
-      `SELECT callsign FROM flight_data_records
-        WHERE controlling_cid=$1
-          AND server=$2
-          AND current_sector IN (
-                SELECT s.name FROM sectors s
-                  JOIN sector_ownerships o ON o.sector_id=s.id
-                 WHERE o.controller_cid=$1 AND o.server=$2)
+    //
+    // Wherever the aircraft is: a tag accepted early is still in the sector before. ML-BLA_CTR
+    // dropped with JST355 and JST612 accepted from GUN in WOL, and neither came back (28 Dec 2026).
+    // Still in this controller's name means nobody has taken it since. Those outside are listed
+    // again in flights_outside, as the plugin cannot find a sector for them by position. They are
+    // this callsign's only, not a second session's under the same cid, and none are given to a
+    // controller left with no sectors.
+    const own = (await client.query<{ callsign: string; inside: boolean }>(
+      `WITH held AS (
+         SELECT s.name FROM sectors s JOIN sector_ownerships o ON o.sector_id=s.id
+          WHERE o.controller_cid=$1 AND o.server=$2)
+       SELECT callsign,inside FROM (
+         SELECT callsign,controlling_callsign,coalesce(current_sector IN (SELECT name FROM held),false) AS inside
+           FROM flight_data_records WHERE controlling_cid=$1 AND server=$2) f
+        WHERE inside OR (upper(controlling_callsign)=upper($3) AND EXISTS (SELECT 1 FROM held))
         ORDER BY callsign`,
-      [request.controller.cid, request.controller.server])).rows.map(row => row.callsign));
+      [request.controller.cid, request.controller.server, request.controller.callsign])).rows;
+    restoredFlights.push(...own.map(row => row.callsign));
+    const outsideFlights = own.filter(row => !row.inside).map(row => row.callsign);
 
     await writeDiagnosticLog(client, request.controller, "ServerSector", "Resume processed", {
       action: "resume",
@@ -890,10 +917,11 @@ export async function sectorRoutes(app: FastifyInstance): Promise<void> {
       resumed,
       not_resumed: notResumed,
       position_handover: handover.from ? { from: handover.from, sectors: handover.sectors, flights: handover.flights } : null,
-      restored_flights: restoredFlights
+      restored_flights: restoredFlights,
+      outside_flights: outsideFlights
     });
 
-    return { resumed, not_resumed: notResumed, flights: restoredFlights, sync: await syncPayload(client, request.controller) };
+    return { resumed, not_resumed: notResumed, flights: restoredFlights, flights_outside: outsideFlights, sync: await syncPayload(client, request.controller) };
   }));
 
   app.post<{ Params: { id: string } }>("/sector-requests/:id/accept", async (request, reply) => {
