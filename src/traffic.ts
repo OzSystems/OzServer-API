@@ -122,6 +122,7 @@ export const ENDPOINTS: Record<string, EndpointInfo> = {
   "POST /api/v1/admin/messages": other("Console: send a message", "Sends a developer message to controllers."),
   "POST /api/v1/admin/messages/:id/withdraw": other("Console: withdraw a message", "Stops a developer message being shown to anyone else."),
   "GET /api/v1/admin/tas": other("Console: TAS tab", "Every tracked flight's TAS check."),
+  "GET /api/v1/admin/sessions": other("Console: Sessions tab", "A search of past controller connections."),
   "GET /api/v1/admin/traffic": other("Console: Traffic tab", "These figures."),
   "GET /api/v1/admin/divisions": other("Console: Divisions tab", "Each division's code and keys."),
   "PUT /api/v1/admin/divisions/:region": other("Console: change a division's code", "Changes the address a division's stats are at."),
