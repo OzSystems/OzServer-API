@@ -170,9 +170,9 @@ answers `401`.
 | `POST /sectors/:name/claim` | Claim a sector and its group; `409` with the conflicts when another controller holds part of it. A dropped controller's sectors are conflicts too (`owner.dropped`, with `released_at`) unless the body has `take_dropped: true`. So are sectors worked by a controller without the plugin (`owner.external`) unless it has `take_external: true` |
 | `POST /sectors/:name/release` | Release a sector |
 | `POST /sectors/:name/request` | Ask the current owner for a sector |
-| `POST /sectors/commit` | Apply a set of claims, releases and requests in one transaction; `take_dropped` and `take_external` as for a claim |
+| `POST /sectors/commit` | Apply a set of claims, releases and requests in one transaction; `release_only` gives up a sector without what it covers; `take_dropped` and `take_external` as for a claim |
 | `POST /sectors/release-all` | Release everything, on a deliberate disconnect |
-| `POST /sectors/resume` | Recover sectors, and the tags to restore, after a dropped connection. `not_resumed` lists the ones another controller holds now, which can be requested back together |
+| `POST /sectors/resume` | Recover sectors, and the tags to restore, after a dropped connection. `not_resumed` lists the ones another controller holds now, which can be requested back together. `flights_outside` lists the tags whose aircraft is not in a sector the controller holds, such as one accepted early |
 | `POST /sector-requests/:id/accept` · `/reject` · `/cancel` | Answer or withdraw one request |
 | `POST /sector-requests/accept-batch` · `/reject-batch` | Answer several requests at once |
 | `POST /sector-requests/:id/acknowledge-rejection` | Confirm a rejection was shown to the requester |

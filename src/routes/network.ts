@@ -1,8 +1,10 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { pool } from "../db.js";
+import { writeDiagnosticLog } from "../diagnostics.js";
 import { publish } from "../events.js";
 import { externalHoldings, holdingsSignature, invalidateExternalHoldings, isControllerCallsign, noteNetworkReport } from "../external-control.js";
+import type { ControllerIdentity } from "../types.js";
 
 // The controllers a plugin's vatSys can see, for working out whose airspace is held by someone
 // without the plugin (external-control.ts). Each plugin reports every NetworkReportInterval (15 s)
@@ -28,6 +30,25 @@ const reportSchema = z.object({
 // What the holdings last were on each server, so a report that changes nothing announces nothing.
 const lastSignature = new Map<string, string>();
 
+// Who was last counted as working without the plugin on each server, so each is logged once as they
+// start and stop: what the server knew, and when, is otherwise nowhere in the logs.
+const lastCounted = new Map<string, Set<string>>();
+
+async function logCounted(reporter: ControllerIdentity, counted: string[]): Promise<void> {
+  const before = lastCounted.get(reporter.server) ?? new Set<string>();
+  const now = new Set(counted);
+  // Before the first write, so a report arriving meanwhile does not log the same change again.
+  lastCounted.set(reporter.server, now);
+  const started = counted.filter(callsign => !before.has(callsign));
+  const ended = [...before].filter(callsign => !now.has(callsign));
+  if (started.length === 0 && ended.length === 0) return;
+  const parts = [
+    started.length ? `Online without the plugin: ${started.join(", ")}` : "",
+    ended.length ? `No longer: ${ended.join(", ")}` : ""
+  ].filter(Boolean);
+  await writeDiagnosticLog(pool, reporter, "External", parts.join(". "), { action: "without_plugin_changed", started, ended });
+}
+
 export async function networkRoutes(app: FastifyInstance): Promise<void> {
   app.post("/network/controllers", async (request, reply) => {
     const parsed = reportSchema.safeParse(request.body ?? {});
@@ -36,7 +57,7 @@ export async function networkRoutes(app: FastifyInstance): Promise<void> {
 
     // Whatever it saw, even nobody: a controller this plugin has stopped listing has logged off
     // (external-control.ts), and that is told from its reports going on without them.
-    noteNetworkReport(server, cid);
+    noteNetworkReport(server, cid, parsed.data.controllers.map(controller => controller.callsign));
 
     // One row per callsign, in one statement: a statement may not touch the same row twice, and a
     // plugin on a busy night lists hundreds.
@@ -61,6 +82,7 @@ export async function networkRoutes(app: FastifyInstance): Promise<void> {
     const signature = holdingsSignature(external.holdings);
     if (lastSignature.has(server) && lastSignature.get(server) !== signature) await publish({ type: "sectors", server });
     lastSignature.set(server, signature);
+    await logCounted(request.controller, external.counted);
     return reply.code(204).send();
   });
 }

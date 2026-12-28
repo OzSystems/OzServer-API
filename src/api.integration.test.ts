@@ -76,6 +76,10 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
     await sector("INA", "XX-INA_CTR", []);
     await sector("OUT", "XX-OUT_APP", []);
     await sector("FAR", "XX-FAR_CTR", []);
+    // Three deep, as ML-BLA_CTR over ML_APP over ML_DEP.
+    await sector("TOP", "XX-TOP_CTR", ["MID"]);
+    await sector("MID", "XX-MID_CTR", ["LOW"]);
+    await sector("LOW", "XX-LOW_CTR", []);
     // FAR on 128.400, and a tower elsewhere sharing it: an en-route controller on 128.400 works FAR
     // only (external-control.ts frequencySectors). Set before the app starts, which caches sectors.
     await db.query("UPDATE sectors SET frequency='128.400' WHERE name='FAR'");
@@ -951,6 +955,26 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
       expect(await holder("QFA2")).toBe(before.cid);
     });
 
+    it("gives back a tag accepted early, before its aircraft is in a sector held here, unless somebody has taken it", async () => {
+      await post("/sectors/OUT/release", before);
+      await post("/sectors/OUT/claim", third);
+      await push(before, "QFA3", "OUT");
+      await push(before, "QFA4", "OUT");
+      await push(third, "QFA4", "OUT");
+      const resumed = (await logOn(before)).json();
+      expect(resumed.flights).toEqual(["QFA1", "QFA2", "QFA3"]);
+      expect(resumed.flights_outside).toEqual(["QFA3"]);
+    });
+
+    it("gives a controller back as another callsign, or left with no sectors, no tag from outside", async () => {
+      await push(before, "QFA3", "ELSEWHERE");
+      const other = (await post("/sectors/resume", { cid: before.cid, callsign: "XX-NEW_CTR" })).json();
+      expect(other.flights_outside).toEqual([]);
+      await db.query("TRUNCATE sector_ownerships");
+      const none = (await post("/sectors/resume", before)).json();
+      expect(none.flights).toEqual([]);
+    });
+
     it("does the same after a deliberate disconnect", async () => {
       await post("/sectors/release-all", before);
       expect(await holder("QFA1")).toBeNull();
@@ -1327,6 +1351,98 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
       ]);
       await get("/sectors/sync", primary);
       expect((await controlled(third)).filter(row => row.owner.external)).toEqual([]);
+    });
+
+    // ML_DEP held all of Melbourne approach when somebody logged on as ML_APP without the plugin, then
+    // logged off: it all went to ML-BLA_CTR, who had to give it up by hand (28 Dec 2026).
+    describe("when the controller holding their position leaves", () => {
+      const above: Identity = { cid: 1000020, callsign: "XX-TOP_CTR" };
+      const leaver: Identity = { cid: 1000021, callsign: "XX-LOW_CTR" };
+      const owners = async () => Object.fromEntries((await db.query(
+        "SELECT s.name,o.controller_callsign FROM sector_ownerships o JOIN sectors s ON s.id=o.sector_id")).rows
+        .map(row => [row.name, row.controller_callsign]));
+      const outsiders = async () => (await controlled(above)).filter(row => row.owner.external).map(row => [row.name, row.owner.callsign]).sort();
+
+      beforeEach(async () => {
+        await post("/sectors/TOP/claim", above, { exclude: ["MID", "LOW"] });
+        await post("/sectors/MID/claim", leaver);
+        expect(await owners()).toEqual({ TOP: above.callsign, MID: leaver.callsign, LOW: leaver.callsign });
+      });
+      const arrive = async () => {
+        await report(above, [{ callsign: "XX-MID_CTR", frequencies: [], sectors: ["MID"], atis: [] }]);
+        // Held by a present owner: theirs still, until they give it.
+        expect(await outsiders()).toEqual([]);
+      };
+
+      it("leaves it to them on logging off, not to whoever is above", async () => {
+        await arrive();
+        expect((await post("/sectors/release-all", leaver)).statusCode).toBe(204);
+        expect(await owners()).toEqual({ TOP: above.callsign });
+        expect(await outsiders()).toEqual([["LOW", "XX-MID_CTR"], ["MID", "XX-MID_CTR"]]);
+        // The one above, taking back what it covers, is told whose it is.
+        await post("/sectors/TOP/claim", above);
+        expect(await owners()).toEqual({ TOP: above.callsign });
+      });
+
+      it("leaves it to them when the connection drops", async () => {
+        await arrive();
+        await goQuiet(leaver);
+        await db.query("UPDATE plugin_clients SET last_seen_at=now()-interval '1 minute' WHERE controller_cid=$1", [leaver.cid]);
+        await runMaintenance();
+        expect(await owners()).toEqual({ TOP: above.callsign });
+      });
+
+      it("shows it as theirs as soon as it is released to them", async () => {
+        await arrive();
+        await present(leaver);
+        await post("/sectors/MID/release", leaver);
+        // The leaver's own position stays theirs while they are on it.
+        expect(await outsiders()).toEqual([["MID", "XX-MID_CTR"]]);
+      });
+
+      it("gives up only the sectors chosen, keeping what they cover", async () => {
+        await arrive();
+        await post("/sectors/TOP/release", above);
+        // TOP covers MID, which covers LOW.
+        await post("/sectors/TOP/claim", leaver);
+        expect(Object.keys(await owners()).sort()).toEqual(["LOW", "MID", "TOP"]);
+        const response = await post("/sectors/commit", leaver, { release_only: ["MID"] });
+        expect(response.json().result.released).toEqual(["MID"]);
+        expect(await owners()).toEqual({ TOP: leaver.callsign, LOW: leaver.callsign });
+        // Nobody else's to give.
+        expect((await post("/sectors/commit", above, { release_only: ["LOW"] })).json().result.failed).toEqual(["LOW"]);
+      });
+
+      it("still goes to whoever is above with nobody on it", async () => {
+        await post("/sectors/release-all", leaver);
+        expect(await owners()).toEqual({ TOP: above.callsign, MID: above.callsign, LOW: above.callsign });
+      });
+    });
+
+    it("counts a callsign last used with the plugin as soon as it is back on the plugins' lists", async () => {
+      const { invalidateExternalHoldings, noteNetworkReport } = await import("./external-control.js");
+      const callsign = "XX-FAR_CTR";
+      const watcher = 1000030;
+      const before = Date.now();
+      const holders = async () => {
+        invalidateExternalHoldings("live");
+        return (await controlled(third)).filter(row => row.owner.external).map(row => [row.name, row.owner.callsign]);
+      };
+      // Ran the plugin until five minutes ago, and was on the watcher's list until then.
+      await db.query(
+        `INSERT INTO plugin_clients (controller_cid,controller_callsign,server,last_seen_at) VALUES (1000031,$1,'live',now()-interval '5 minutes')
+         ON CONFLICT (server,controller_callsign,controller_cid) DO UPDATE SET last_seen_at=excluded.last_seen_at`, [callsign]);
+      for (let ago = 360; ago > 0; ago -= 15) noteNetworkReport("live", watcher, ago >= 300 ? [callsign] : [], before - ago * 1000);
+      const seen = [{ callsign, frequencies: [], sectors: ["FAR"], atis: [] }];
+
+      // A plugin that has only just connected cannot say they were away.
+      await report(third, seen.map(row => ({ ...row, callsign: "XX-NEW_CTR", sectors: [] })));
+      expect(await holders()).toEqual([]);
+
+      await report({ cid: watcher, callsign: "XX-WAT_CTR" }, seen);
+      expect(await holders()).toEqual([["FAR", callsign]]);
+      const logged = (await db.query("SELECT message FROM client_logs WHERE category='External' ORDER BY id DESC LIMIT 1")).rows[0];
+      expect(logged.message).toContain(`Online without the plugin: ${callsign}`);
     });
 
     it("never counts a plugin user who has left, or dropped, as working without it", async () => {
