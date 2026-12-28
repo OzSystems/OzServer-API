@@ -23,6 +23,7 @@ import { serverRoutes } from "./routes/servers.js";
 import { publicSessionRoutes, sessionRoutes } from "./routes/sessions.js";
 import { adminDivisionRoutes, publicDivisionRoutes } from "./routes/divisions.js";
 import { adminTasRoutes, tasRoutes } from "./routes/tas.js";
+import { adminSessionSearchRoutes } from "./routes/session-search.js";
 import { adminTrafficRoutes } from "./routes/traffic.js";
 import { adminEventControllerRoutes } from "./routes/event-controllers.js";
 import { sectorRoutes } from "./routes/sectors.js";
@@ -114,6 +115,8 @@ export async function buildApp() {
     await adminTasRoutes(publicApi);
     // Token-gated (CONSOLE_TOKEN): the console's Traffic section.
     await adminTrafficRoutes(publicApi);
+    // Token-gated (CONSOLE_TOKEN): the console's Sessions section.
+    await adminSessionSearchRoutes(publicApi);
     // Token-gated (CONSOLE_TOKEN): the console's All controllers section.
     await adminEventControllerRoutes(publicApi);
   }, { prefix: "/api/v1" });

@@ -11,7 +11,7 @@ import { DIVISIONS, facilityType } from "../sessions.js";
 // there: a controller sees their own and nobody else's, so it is never public.
 
 // Answering since this long ago: still connected, as far as the recorder knows.
-const ONLINE_SECONDS = 90;
+export const ONLINE_SECONDS = 90;
 
 const querySchema = z.object({
   cid: z.coerce.number().int().positive().max(99_999_999),

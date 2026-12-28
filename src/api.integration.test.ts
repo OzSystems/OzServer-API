@@ -1660,6 +1660,53 @@ describe.skipIf(!databaseUrl)("API against Postgres", () => {
     expect((await call("GET", "/api/v1/admin/divisions", undefined, consoleToken)).json()).toHaveLength(3);
     await call("PUT", "/api/v1/admin/divisions/australia", { code: "PAC" }, consoleToken);
   });
+  it("finds past controller connections by time, position and controller, for the console", async () => {
+    await db.query("TRUNCATE controller_sessions CASCADE");
+    await db.query("DELETE FROM controller_names WHERE cid IN (1000001,1000002)");
+    await db.query("INSERT INTO controller_names (cid,name) VALUES (1000001,'Joshua Example'), (1000002,'100% Real')");
+    await db.query(
+      `INSERT INTO controller_sessions (cid,callsign,division,rating,logon_at,last_seen_at,plugin,sectors) VALUES
+         (1000001,'ML-GUN_CTR','VATPAC',5,'2026-12-20T08:00Z','2026-12-20T11:00Z',true,'["GUN","BLA"]'),
+         (1000001,'ML-BLA_CTR','VATPAC',5,'2026-12-21T08:00Z','2026-12-21T09:30Z',true,'["BLA"]'),
+         (1000002,'SY_APP','VATPAC',4,'2026-12-20T10:30Z','2026-12-20T12:00Z',false,'["SAS"]'),
+         (1000003,'NZ-GUNN_TWR','VATNZ',3,now()-interval '1 hour',now(),false,'[]')`);
+    const read = async (query: string, token = consoleToken) => app.inject({
+      method: "GET", url: `/api/v1/admin/sessions?${query}`, remoteAddress, headers: { authorization: `Bearer ${token}` }
+    });
+    const found = async (query: string) => (await read(query)).json().sessions.map((s: { callsign: string }) => s.callsign);
+
+    expect((await read("", "wrong-token-0123456789abcdef")).statusCode).toBe(401);
+    for (const bad of ["from=yesterday", "from=2026-12-21T00:00Z&to=2026-12-20T00:00Z", "limit=0", "region=mars", "type=X"]) {
+      expect((await read(bad)).statusCode, bad).toBe(400);
+    }
+
+    const all = (await read("")).json();
+    expect(all).toMatchObject({ total: 4, controllers: 3, since: "2026-12-20T08:00:00.000Z" });
+    expect(all.sessions.map((s: { online: boolean }) => s.online)).toEqual([true, false, false, false]);
+    expect(all.sessions[3]).toMatchObject({ cid: 1000001, name: "Joshua Example", callsign: "ML-GUN_CTR", minutes: 180,
+      facility_type: "ENR", sectors: ["GUN", "BLA"], plugin: true });
+    expect(all.sessions[0].name).toBeNull();
+
+    // On at some point in the period, whenever they logged on.
+    expect(await found("from=2026-12-20T10:00Z&to=2026-12-20T10:15Z")).toEqual(["ML-GUN_CTR"]);
+    expect(await found("from=2026-12-20T10:45Z&to=2026-12-20T10:50Z")).toEqual(["SY_APP", "ML-GUN_CTR"]);
+    expect(await found("from=2026-12-20T12:30Z&to=2026-12-21T07:00Z")).toEqual([]);
+    // Part of the callsign, or a sector held.
+    expect(await found("position=gun")).toEqual(["NZ-GUNN_TWR", "ML-GUN_CTR"]);
+    expect(await found("position=bla")).toEqual(["ML-BLA_CTR", "ML-GUN_CTR"]);
+    expect(await found("position=_APP")).toEqual(["SY_APP"]);
+    expect(await found("position=L_BLA")).toEqual([]);
+    expect(await found("who=1000001")).toEqual(["ML-BLA_CTR", "ML-GUN_CTR"]);
+    expect(await found("who=joshua")).toEqual(["ML-BLA_CTR", "ML-GUN_CTR"]);
+    expect(await found("who=0%25")).toEqual(["SY_APP"]);
+    expect(await found("region=new-zealand")).toEqual(["NZ-GUNN_TWR"]);
+    expect(await found("type=APP/DEP")).toEqual(["SY_APP"]);
+    expect(await found("type=ENR&plugin=yes&to=2026-12-20T23:00Z")).toEqual(["ML-GUN_CTR"]);
+    expect(await found("plugin=no")).toEqual(["NZ-GUNN_TWR", "SY_APP"]);
+    const page = (await read("limit=1&offset=1")).json();
+    expect(page.total).toBe(4);
+    expect(page.sessions.map((s: { callsign: string }) => s.callsign)).toEqual(["ML-BLA_CTR"]);
+  });
   it("counts what each endpoint is asked and the data it moves, for the console, the most data first", async () => {
     const { flushTraffic, noteTraffic } = await import("./traffic.js");
     await flushTraffic();
