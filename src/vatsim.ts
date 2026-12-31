@@ -105,6 +105,18 @@ export function vatsimDataPulledAt(): number | null {
   return recentData() !== null ? dataCache.fetchedAt : null;
 }
 
+// How long without the feed before /health says so.
+const MISSING_AFTER_MS = 2 * 60_000;
+const startedAt = Date.now();
+
+// When the feed last arrived (epoch ms), once that is over two minutes ago; null while it is arriving.
+// Starts a refresh if one is due, so that asking each minute is enough to keep the answer true.
+export function vatsimMissingSince(): number | null {
+  if (dataCache.expires <= Date.now()) void vatsimData();
+  const last = dataCache.fetchedAt || startedAt;
+  return Date.now() - last > MISSING_AFTER_MS ? last : null;
+}
+
 export async function afvTransceivers(): Promise<TransceiverEntry[]> {
   if (transceiverCache.expires > Date.now()) return transceiverCache.value;
   transceiverRefresh ??= (async () => {
