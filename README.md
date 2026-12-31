@@ -94,8 +94,8 @@ npm run dataset:sync            # loads sectors and positions from the vatSys da
 npm run dev
 ```
 
-The API listens on `http://localhost:3000`. `GET /health` reports the process and its database
-connection.
+The API listens on `http://localhost:3000`. `GET /health` reports the process, its database
+connection and whether VATSIM's datafeed is arriving.
 
 | Script | Purpose |
 | --- | --- |
@@ -218,7 +218,7 @@ answers `401`.
 | `POST /admin/divisions/:region/tokens` · `DELETE /admin/divisions/:region/tokens/:id` | Makes a division key (`{"label":"..."}`; the answer is the only time the key is sent) or revokes one. Listed, by label and first characters, with `GET /admin/divisions`. `CONSOLE_TOKEN` required |
 | `GET /admin/sessions?from=&to=&position=&who=&region=&type=&plugin=&limit=&offset=` | Recorded controller connections, newest first, by when they were on, position (part of the callsign, or a sector held), CID or name, region, kind of position and plugin. `CONSOLE_TOKEN` required; called by the website's /console (Sessions) |
 | `GET /admin/traffic?hours=` | Requests and bytes for each endpoint over the last hours (24 by default, 90 days at most), grouped and described in plain words ([`src/traffic.ts`](src/traffic.ts)). Bodies only, before Caddy compresses them. `CONSOLE_TOKEN` required; called by the website's /console (Traffic) |
-| `GET /health` (not under `/api/v1`) | Liveness and database connectivity |
+| `GET /health` (not under `/api/v1`) | Liveness and database connectivity. Without VATSIM's datafeed for two minutes it still answers `200`, with an `X-OzSystems-Degraded` header for the status page |
 
 ### Event recordings
 

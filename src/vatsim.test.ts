@@ -40,3 +40,21 @@ it("asks for the address again after a fetch from it fails", async () => {
   expect(await vatsimData()).not.toBeNull();
   expect(asked).toEqual([STATUS, FEED, FEED, STATUS, FEED]);
 });
+
+it("says since when the feed has been missing, once that is two minutes, and fetches it again itself", async () => {
+  const { vatsimData, vatsimMissingSince } = await import("./vatsim.js");
+  await vatsimData();
+  const last = Date.now();
+  expect(vatsimMissingSince()).toBeNull();
+
+  feedUp = false;
+  for (let i = 0; i < 2; i++) { await vi.advanceTimersByTimeAsync(60_000); expect(vatsimMissingSince()).toBeNull(); }
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(vatsimMissingSince()).toBe(last);
+
+  feedUp = true;
+  await vi.advanceTimersByTimeAsync(60_000);
+  vatsimMissingSince();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(vatsimMissingSince()).toBeNull();
+});

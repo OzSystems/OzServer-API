@@ -28,6 +28,7 @@ import { adminTrafficRoutes } from "./routes/traffic.js";
 import { adminEventControllerRoutes } from "./routes/event-controllers.js";
 import { sectorRoutes } from "./routes/sectors.js";
 import { countTraffic } from "./traffic.js";
+import { vatsimMissingSince } from "./vatsim.js";
 
 // When each plugin client's presence was last written - see the heartbeat hook below.
 const PLUGIN_CLIENT_REFRESH_MS = 2000;
@@ -86,10 +87,14 @@ export async function buildApp() {
   app.get("/health", async (_request, reply) => {
     try {
       await pool.query("SELECT 1");
-      return { status: "ok", database: "ok" };
     } catch {
       return reply.code(503).send({ status: "unhealthy", database: "unavailable" });
     }
+    // Still 200 without VATSIM's datafeed, or a deploy would be undone while VATSIM is down. The
+    // status page (System-Status) reads the header.
+    const missingSince = vatsimMissingSince();
+    if (missingSince !== null) reply.header("X-OzSystems-Degraded", `vatsim-data; since=${Math.floor(missingSince / 1000)}`);
+    return { status: "ok", database: "ok", vatsim: missingSince === null ? "ok" : "unavailable" };
   });
   // Each division's public stats at api.ozserver.org/stats/{code} - the root, not /api/v1: the
   // address divisions are given.
